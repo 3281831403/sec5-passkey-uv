@@ -3,7 +3,7 @@
 The wire format of the authenticator data, the meaning of the flag bits and
 the trusted-context checks are described in the repository README.  Nothing in
 this module reads the system clock or any ambient state: every decision is a
-function of the arguments.
+function of the arguments, and no argument is ever mutated.
 """
 
 from __future__ import annotations
@@ -21,11 +21,13 @@ FLAG_BS = 0x10
 FLAG_AT = 0x40
 FLAG_ED = 0x80
 
+# Bits 1 and 5 are reserved and must always be zero.
 _RESERVED_MASK = 0x02 | 0x20
 _MIN_CREDENTIAL_ID = 16
 _MAX_CREDENTIAL_ID = 1023
 _DEFAULT_PORTS = {"https": 443, "http": 80}
 _UV_POLICIES = ("required", "preferred", "discouraged")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def _failure(reason: str) -> Dict[str, Any]:
@@ -59,13 +61,19 @@ def check_flags(flags: int) -> Dict[str, bool]:
     }
     if decoded["uv"] and not decoded["up"]:
         raise ValueError("user verification requires user presence")
+    if decoded["bs"] and not decoded["be"]:
+        raise ValueError("backup state requires backup eligibility")
     if decoded["ed"] and not decoded["at"]:
         raise ValueError("extension data requires attested credential data")
     return decoded
 
 
 def parse_auth_data(data: bytes) -> Dict[str, Any]:
-    """Parse authenticator data into its structural components."""
+    """Parse authenticator data into its structural components.
+
+    Any truncation, inconsistent declared length or trailing byte that the
+    flag bits do not account for is rejected as a structural error.
+    """
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("authenticator data must be bytes")
     raw = bytes(data)
@@ -77,12 +85,16 @@ def parse_auth_data(data: bytes) -> Dict[str, Any]:
     position = 37
     attested: Optional[Dict[str, Any]] = None
     if flags & FLAG_AT:
+        # AAGUID (16 bytes) followed by the 2-byte credential id length.
         if len(raw) < position + 18:
             raise ValueError("attested credential data is truncated")
         aaguid = raw[position:position + 16]
         position += 16
         credential_id_length = int.from_bytes(raw[position:position + 2], "big")
         position += 2
+        if not _MIN_CREDENTIAL_ID <= credential_id_length <= _MAX_CREDENTIAL_ID:
+            raise ValueError("credential id length is out of range")
+        # The credential id is followed by a 2-byte public-key length.
         if len(raw) < position + credential_id_length + 2:
             raise ValueError("credential id is truncated")
         credential_id = raw[position:position + credential_id_length]
@@ -106,8 +118,10 @@ def parse_auth_data(data: bytes) -> Dict[str, Any]:
             raise ValueError("extension data is truncated")
         extension_length = int.from_bytes(raw[position:position + 2], "big")
         position += 2
-        extensions = raw[position:position + max(extension_length - 1, 0)]
-        position = len(raw)
+        if len(raw) < position + extension_length:
+            raise ValueError("extension data is truncated")
+        extensions = raw[position:position + extension_length]
+        position += extension_length
     if position != len(raw):
         raise ValueError("unexpected trailing authenticator data")
     return {
@@ -145,26 +159,50 @@ def _parse_client_data(client_data_json: Any) -> Dict[str, Any]:
 
 
 def _origin_key(value: Any) -> Tuple[str, str, int]:
+    """Return a canonical (scheme, host, port) tuple for an origin string.
+
+    The scheme and host compare case-insensitively, the default port is
+    normalised away, and an origin that carries a path, query, fragment or
+    user-info is rejected outright.
+    """
     if not isinstance(value, str) or not value:
         raise ValueError("origin must be a non-empty string")
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError("origin is not a valid url") from exc
     scheme = parsed.scheme.lower()
     if scheme not in _DEFAULT_PORTS:
         raise ValueError("origin scheme is not supported")
     host = parsed.hostname
     if not host:
         raise ValueError("origin is missing a host")
-    return (scheme, host.lower(), 0)
+    if parsed.username or parsed.password:
+        raise ValueError("origin must not carry user info")
+    if parsed.path not in ("",):
+        raise ValueError("origin must not carry a path")
+    if parsed.query or parsed.fragment:
+        raise ValueError("origin must not carry a query or fragment")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("origin port is invalid") from exc
+    if port is None:
+        port = _DEFAULT_PORTS[scheme]
+    return (scheme, host.lower(), port)
 
 
 def _hex_id(value: Any) -> str:
+    """Validate a hex credential identifier and return it lower-cased."""
     if not isinstance(value, str) or not value:
         raise ValueError("credential id must be a non-empty hex string")
-    for character in value:
-        if character not in "0123456789abcdefABCDEF":
-            raise ValueError("credential id must be hexadecimal")
     if len(value) % 2:
         raise ValueError("credential id must have an even number of digits")
+    if any(character not in _HEX_DIGITS for character in value):
+        raise ValueError("credential id must be hexadecimal")
+    raw = bytes.fromhex(value)
+    if not _MIN_CREDENTIAL_ID <= len(raw) <= _MAX_CREDENTIAL_ID:
+        raise ValueError("credential id length is out of range")
     return value.lower()
 
 
@@ -197,6 +235,7 @@ def verify_assertion(
     stored: Mapping[str, Any],
 ) -> Dict[str, Any]:
     """Verify one assertion against the expected ceremony context."""
+    # Structural errors take precedence over every other rejection.
     try:
         auth = parse_auth_data(auth_data)
     except (TypeError, ValueError):
@@ -213,10 +252,12 @@ def verify_assertion(
         record = normalize_credential(stored)
     except (TypeError, ValueError):
         return _failure("malformed_stored")
+    if not isinstance(expected, Mapping):
+        return _failure("unknown_credential")
     try:
         expected_id = _hex_id(expected.get("credential_id"))
     except (AttributeError, TypeError, ValueError):
-        return _failure("malformed_expected")
+        return _failure("unknown_credential")
     if expected_id != record["credential_id"]:
         return _failure("unknown_credential")
     attested = auth["attested_credential_data"]
@@ -229,27 +270,37 @@ def verify_assertion(
     try:
         client_origin = _origin_key(client.get("origin"))
         expected_origin = _origin_key(expected.get("origin"))
-        if client_origin[0] != expected_origin[0] or not client_origin[1].endswith(expected_origin[1]):
-            return _failure("origin_mismatch")
     except (AttributeError, TypeError, ValueError):
         return _failure("origin_mismatch")
+    if client_origin != expected_origin:
+        return _failure("origin_mismatch")
     challenge = expected.get("challenge")
-    if not isinstance(challenge, str) or challenge not in str(client.get("challenge", "")):
+    if not isinstance(challenge, str) or client.get("challenge") != challenge:
         return _failure("challenge_mismatch")
     rp_id = expected.get("rp_id")
     if not isinstance(rp_id, str) or not rp_id:
         return _failure("rp_id_mismatch")
-    expected_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    # Domain comparison is case-insensitive, so normalise before hashing.
+    expected_hash = hashlib.sha256(rp_id.lower().encode("utf-8")).digest()
     if not hmac.compare_digest(auth["rp_id_hash"], expected_hash):
         return _failure("rp_id_mismatch")
     if not flags["up"]:
         return _failure("user_presence_required")
     policy = expected.get("user_verification", "required")
     if policy not in _UV_POLICIES:
-        return _failure("malformed_expected")
+        # Fail closed on an unknown policy.
+        policy = "required"
+    if policy == "required" and not flags["uv"]:
+        return _failure("user_verification_required")
+    # A zero on either side disables the monotonic counter check; otherwise
+    # the new counter must be strictly greater, so equality is a replay.
     if auth["sign_count"] and record["sign_count"]:
-        if auth["sign_count"] < record["sign_count"]:
+        if auth["sign_count"] <= record["sign_count"]:
             return _failure("sign_count_replay")
+    if flags["be"] != record["backup_eligible"]:
+        return _failure("backup_eligible_mismatch")
+    if flags["bs"] != record["backup_state"]:
+        return _failure("backup_state_mismatch")
     return {
         "ok": True,
         "reason": "ok",
@@ -263,23 +314,24 @@ def verify_assertion(
 
 
 def batch_verify(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Verify several independent assertions in order."""
+    """Verify several independent assertions in order.
+
+    Every entry is evaluated on its own: no deduplication set, counter or
+    backup state is shared, so one entry can never influence another.
+    """
     if not isinstance(records, (list, tuple)):
         raise ValueError("records must be a sequence")
     results: List[Dict[str, Any]] = []
-    seen: set = set()
-    for record in records:
-        credential_id = str(record["stored"].get("credential_id", "")).lower()
-        if credential_id in seen:
-            results.append(_failure("duplicate_credential"))
+    for item in records:
+        if not isinstance(item, Mapping):
+            results.append(_failure("malformed_stored"))
             continue
-        seen.add(credential_id)
         results.append(
             verify_assertion(
-                record["auth_data"],
-                record["client_data_json"],
-                record["expected"],
-                record["stored"],
+                item.get("auth_data"),
+                item.get("client_data_json"),
+                item.get("expected"),
+                item.get("stored"),
             )
         )
     return results
